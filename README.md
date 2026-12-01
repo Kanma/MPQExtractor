@@ -184,6 +184,7 @@ inside the MPQ archive:**
     written	war3map.w3i	war3map.w3i
     written	war3mapImported\\icon.blp	icon.blp
     renamed	ReplaceableTextures\\icon.blp	icon (2).blp
+    duplicate	war3mapImported\\\\icon.blp	icon.blp
     failed	missing.txt	
 
 `--report <FILE>` writes one line per file matched by `-e`, in the order they are extracted:
@@ -197,6 +198,9 @@ column matches the file name on disk byte for byte. The statuses are:
 - `renamed`: an earlier file of the same run was already written to that path (two entries with the
   same name in different folders without `-f`, or names that differ only in case with `-c`), so this
   one was written next to it as `name (2).ext`, `name (3).ext`, ...;
+- `duplicate`: the entry points at the same data as an entry written in this run (several
+  hash-table entries can point at one block; map protectors and some editors do this), so it is not
+  written again; the path is that of the file already written;
 - `failed`: the entry could not be extracted. Storm creates the file before reading the entry, so a
   failed read can leave a partial (often empty) file; its path is given if so, and empty otherwise.
   Such a file is kept as before and not written over by a later entry.
@@ -204,6 +208,19 @@ column matches the file name on disk byte for byte. The statuses are:
 Renaming happens whether or not `--report` is given: an entry is never written over a file that an
 earlier entry of the same run wrote. Files that were in `--dest` before the run are overwritten as
 before.
+
+Which entry gets a path is decided before anything is written. An entry whose name reads the same as
+its path (no leading, trailing or doubled separator, no `.` or `..` component, no drive prefix, no
+control character), such as `war3map.w3i`, is extracted before entries whose names don't, such as
+`\war3map.w3i`, whatever their order in the archive; among those, the archive's order is kept. So
+where two entries with different data land on one path, the plain name is written there and the other
+is `renamed`; and of the entries that share one block, the plain name is `written` and the others are
+its `duplicate`s. Storm names a block once, so each entry that shares a block is reported under its
+own name from the archive's `(listfile)` or `-a` list where one leads to it, and under the block's
+name otherwise. An encrypted block counts as the same data only for names with the same last
+component (its key is made from it). A name with several locales has one hash-table entry per
+locale, normally each with its own block: those are not duplicates and are extracted as before.
+An exact name given to `-e` is one entry and is extracted as before.
 
 
 ## License

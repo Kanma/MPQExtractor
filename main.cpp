@@ -5,6 +5,7 @@
 #include <vector>
 #include <algorithm>
 #include <set>
+#include <map>
 #include <stdlib.h>
 #include <stdio.h>
 #include <dirent.h>
@@ -25,7 +26,202 @@ struct tSearchResult
 {
     string strFileName;
     string strFullPath;
+    DWORD dwHashIndex;   // the hash-table entry it was found by (HASH_ENTRY_FREE if none)
+    DWORD dwBlockIndex;  // the block holding its data (HASH_ENTRY_FREE for an exact name)
+    DWORD dwFlags;       // the block's flags
 };
+
+
+// The last component of an archive name, as Storm takes it: after the last
+// '\' or '/'.
+static string plainName(const string& name)
+{
+    size_t slash = name.find_last_of("/\\");
+    return (slash == string::npos) ? name : name.substr(slash + 1);
+}
+
+
+// True when a name reads the same as the path it is written to: components
+// separated by '\' or '/', none of them empty (no leading, trailing or
+// doubled separator), "." or "..", no drive prefix ("c:") and no control
+// character. It is the spelling the game itself looks up, so where several
+// entries compete for one output path or share one block, an entry with
+// such a name wins over the others whatever their order in the archive (a
+// map can hold a decoy "\war3map.w3i" ahead of the real "war3map.w3i").
+static bool isPlainName(const string& name)
+{
+    size_t start = 0;
+    while (true)
+    {
+        size_t end = name.find_first_of("/\\", start);
+        if (end == string::npos)
+            end = name.size();
+        string component = name.substr(start, end - start);
+
+        char letter = (char) (component.empty() ? 0 : component[0] | 0x20);
+        if (start == 0 && component.size() == 2 && component[1] == ':' && letter >= 'a' && letter <= 'z')
+            return false;
+        if (component.empty() || component == "." || component == "..")
+            return false;
+        for (string::const_iterator it = component.begin(); it != component.end(); ++it)
+        {
+            unsigned char c = (unsigned char) *it;
+            if (c < 0x20 || c == 0x7f)
+                return false;
+        }
+
+        if (end == name.size())
+            return true;
+        start = end + 1;
+    }
+}
+
+
+// Entries whose data is the same: those that point at one block, which map
+// protectors and some editors do. An encrypted block is decrypted with a key
+// made from the plain name, so there the plain name must match too. Empty
+// for an exact name given to -e, which is never grouped.
+static string sameDataKey(const tSearchResult& r)
+{
+    if (r.dwBlockIndex == HASH_ENTRY_FREE)
+        return "";
+    string key = to_string(r.dwBlockIndex);
+    if (r.dwFlags & MPQ_FILE_ENCRYPTED)
+    {
+        string plain = plainName(r.strFullPath);
+        transform(plain.begin(), plain.end(), plain.begin(), ::toupper);
+        key += "|" + plain;
+    }
+    return key;
+}
+
+
+// Storm keeps one name per block: the first one it learns for it, from the
+// archive's (listfile) or --applylist. Its search returns each hash-table
+// entry that points at a block under that one name. Where a block was found
+// through several entries, each entry is given the name it really has, the
+// first one in the archive's (listfile) or the --applylist file (and
+// matching the search pattern) that leads to it. An entry no list names
+// keeps the block's name.
+static void nameEntriesSharingBlocks(HANDLE hArchive, const string& strApplyListFile,
+                                     const string& strMask, vector<tSearchResult>& results)
+{
+    map<DWORD, unsigned long> found;
+    for (vector<tSearchResult>::const_iterator it = results.begin(); it != results.end(); ++it)
+        ++found[it->dwBlockIndex];
+
+    map<DWORD, size_t> unnamed;  // hash-table entry -> result, for blocks found more than once
+    for (size_t i = 0; i < results.size(); ++i)
+    {
+        if (results[i].dwHashIndex != HASH_ENTRY_FREE && found[results[i].dwBlockIndex] > 1)
+            unnamed[results[i].dwHashIndex] = i;
+    }
+    if (unnamed.empty())
+        return;
+
+    vector<const char*> lists(1, (const char*) NULL);  // NULL: the archive's (listfile)
+    if (!strApplyListFile.empty())
+        lists.push_back(strApplyListFile.c_str());
+
+    for (size_t l = 0; l < lists.size() && !unnamed.empty(); ++l)
+    {
+        SFILE_FIND_DATA listData;
+        HANDLE hList = SListFileFindFirstFile(hArchive, lists[l], strMask.c_str(), &listData);
+        if (!hList)
+            continue;
+        do {
+            // Each locale of a name is its own hash-table entry.
+            LCID locales[16];
+            DWORD dwLocales = sizeof(locales) / sizeof(locales[0]);
+            DWORD dwResult = SFileEnumLocales(hArchive, listData.cFileName, locales, &dwLocales, 0);
+            if (dwResult != ERROR_SUCCESS && dwResult != ERROR_INSUFFICIENT_BUFFER)
+                continue;
+            if (dwLocales > sizeof(locales) / sizeof(locales[0]))
+                dwLocales = sizeof(locales) / sizeof(locales[0]);
+
+            for (DWORD i = 0; i < dwLocales; ++i)
+            {
+                HANDLE hFile = NULL;
+                DWORD dwHashIndex = HASH_ENTRY_FREE;
+                SFileSetLocale(locales[i]);
+                if (SFileOpenFileEx(hArchive, listData.cFileName, SFILE_OPEN_FROM_MPQ, &hFile))
+                {
+                    if (!SFileGetFileInfo(hFile, SFileInfoHashIndex, &dwHashIndex, sizeof(dwHashIndex), NULL))
+                        dwHashIndex = HASH_ENTRY_FREE;
+                    SFileCloseFile(hFile);
+                }
+                SFileSetLocale(0);
+
+                map<DWORD, size_t>::iterator it = unnamed.find(dwHashIndex);
+                if (it != unnamed.end())
+                {
+                    results[it->second].strFullPath = listData.cFileName;
+                    results[it->second].strFileName = plainName(listData.cFileName);
+                    unnamed.erase(it);
+                }
+            }
+        } while (!unnamed.empty() && SListFileFindNextFile(hList, &listData));
+        SListFileFindClose(hList);
+    }
+}
+
+
+// One entry to extract, and the entries with the same data that are not
+// extracted again but reported as its duplicates.
+struct tPlannedEntry
+{
+    size_t index;
+    vector<size_t> duplicates;
+};
+
+
+// What a pattern extraction does, decided before anything is written. Of
+// the entries with the same data (sameDataKey), one is extracted: the first
+// with a plain name (isPlainName) in search order, or else the first; the
+// others are its duplicates. Then the entries with a plain name are
+// extracted before the others (each keeping search order), so that where
+// several entries land on one output path, the plain name is the one
+// written there and the others are renamed.
+static vector<tPlannedEntry> planExtraction(const vector<tSearchResult>& results)
+{
+    map<string, size_t> chosen;  // sameDataKey -> the entry extracted for it
+    for (size_t i = 0; i < results.size(); ++i)
+    {
+        string key = sameDataKey(results[i]);
+        if (key.empty())
+            continue;
+        map<string, size_t>::iterator it = chosen.find(key);
+        if (it == chosen.end())
+            chosen[key] = i;
+        else if (!isPlainName(results[it->second].strFullPath) && isPlainName(results[i].strFullPath))
+            it->second = i;
+    }
+
+    vector<tPlannedEntry> plan;
+    map<size_t, size_t> planned;  // entry -> its place in plan
+    for (size_t i = 0; i < results.size(); ++i)
+    {
+        map<string, size_t>::const_iterator it = chosen.find(sameDataKey(results[i]));
+        if (it == chosen.end() || it->second == i)
+        {
+            planned[i] = plan.size();
+            tPlannedEntry entry;
+            entry.index = i;
+            plan.push_back(entry);
+        }
+    }
+    for (size_t i = 0; i < results.size(); ++i)
+    {
+        map<string, size_t>::const_iterator it = chosen.find(sameDataKey(results[i]));
+        if (it != chosen.end() && it->second != i)
+            plan[planned[it->second]].duplicates.push_back(i);
+    }
+
+    stable_partition(plan.begin(), plan.end(), [&results](const tPlannedEntry& entry) {
+        return isPlainName(results[entry.index].strFullPath);
+    });
+    return plan;
+}
 
 
 // The key under which an output path (relative to --dest) is remembered, to
@@ -181,10 +377,12 @@ void showUsage(const std::string& strApplicationName)
          << "                             <status> TAB <name in the archive> TAB <path written," << endl
          << "                             relative to --dest, '/'-separated; empty if none>." << endl
          << "                             Status is 'written', 'renamed' (another file of this run" << endl
-         << "                             already took the path, so it went to 'name (2).ext' etc.)" << endl
-         << "                             or 'failed' (with the path of the partial file it left, if" << endl
-         << "                             any). Backslash, tab, CR and newline in a field are" << endl
-         << "                             written as \\\\, \\t, \\r and \\n" << endl
+         << "                             already took the path, so it went to 'name (2).ext' etc.)," << endl
+         << "                             'duplicate' (its data is a block already written in this" << endl
+         << "                             run; the path is that file's) or 'failed' (with the path" << endl
+         << "                             of the partial file it left, if any). Backslash, tab, CR" << endl
+         << "                             and newline in a field are written as \\\\, \\t, \\r" << endl
+         << "                             and \\n" << endl
          << endl
          << "Examples:" << endl
          << endl
@@ -455,6 +653,9 @@ int main(int argc, char** argv)
             tSearchResult r;
             r.strFileName = strSearchPattern.substr(strSearchPattern.find_last_of("\\") + 1);
             r.strFullPath = strSearchPattern;
+            r.dwHashIndex = HASH_ENTRY_FREE;
+            r.dwBlockIndex = HASH_ENTRY_FREE;
+            r.dwFlags = 0;
 
             searchResults.push_back(r);
         }
@@ -477,11 +678,17 @@ int main(int argc, char** argv)
                     tSearchResult r;
                     r.strFileName = findData.szPlainName;
                     r.strFullPath = findData.cFileName;
+                    r.dwHashIndex = findData.dwHashIndex;
+                    r.dwBlockIndex = findData.dwBlockIndex;
+                    r.dwFlags = findData.dwFileFlags;
 
                     searchResults.push_back(r);
                 } while (SFileFindNextFile(handle, &findData));
 
                 SFileFindClose(handle);
+
+                if (bExtraction)
+                    nameEntriesSharingBlocks(hArchive, strApplyListFile, strSearchPattern, searchResults);
             }
             else
             {
@@ -503,13 +710,14 @@ int main(int argc, char** argv)
         // Output paths (relative to --dest) written so far in this run. Two
         // entries can map to one path (the same plain name in two folders
         // without --fullpath, names that differ only in case with
-        // --lowercase); the later one is written next to it instead of over
-        // it (uniqueOutputPath).
+        // --lowercase); the one extracted later (planExtraction) is written
+        // next to it instead of over it (uniqueOutputPath).
         set<string> writtenPaths;
 
-        vector<tSearchResult>::iterator iter, iterEnd;
-        for (iter = searchResults.begin(), iterEnd = searchResults.end(); iter != iterEnd; ++iter)
+        vector<tPlannedEntry> plan = planExtraction(searchResults);
+        for (vector<tPlannedEntry>::const_iterator planned = plan.begin(); planned != plan.end(); ++planned)
         {
+            const tSearchResult* iter = &searchResults[planned->index];
             string strOutPath;
 
             if (bUseFullPath)
@@ -577,11 +785,17 @@ int main(int argc, char** argv)
                 {
                     writeReportLine(pReport, "failed", iter->strFullPath, "");
                 }
+                for (size_t i = 0; i < planned->duplicates.size(); ++i)
+                    writeReportLine(pReport, "failed", searchResults[planned->duplicates[i]].strFullPath, "");
                 continue;
             }
 
             writtenPaths.insert(outputPathKey(strOutPath));
             writeReportLine(pReport, szStatus, iter->strFullPath, strOutPath);
+
+            // The same data under other names is not written again.
+            for (size_t i = 0; i < planned->duplicates.size(); ++i)
+                writeReportLine(pReport, "duplicate", searchResults[planned->duplicates[i]].strFullPath, strOutPath);
         }
     }
 
