@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <set>
 #include <stdlib.h>
 #include <stdio.h>
 #include <dirent.h>
@@ -27,6 +28,71 @@ struct tSearchResult
 };
 
 
+// The key under which an output path (relative to --dest) is remembered, to
+// notice two entries of one run being written to the same file. Windows and
+// macOS file systems ignore case by default, so case is folded there.
+static string outputPathKey(const string& path)
+{
+    string key = path;
+#if defined(WIN32) || defined(__APPLE__)
+    transform(key.begin(), key.end(), key.begin(), ::tolower);
+#endif
+    return key;
+}
+
+
+// A path next to "path" that no earlier entry of this run was written to:
+// "dir/name (2).ext", "dir/name (3).ext", ... The extension is the part of the
+// last component from its last '.', unless that '.' is the first character.
+static string uniqueOutputPath(const string& path, const set<string>& written)
+{
+    size_t slash = path.find_last_of('/');
+    size_t nameStart = (slash == string::npos) ? 0 : slash + 1;
+    size_t dot = path.find_last_of('.');
+    if (dot == string::npos || dot <= nameStart)
+        dot = path.size();
+
+    for (unsigned long n = 2; ; ++n)
+    {
+        string candidate = path.substr(0, dot) + " (" + to_string(n) + ")" + path.substr(dot);
+        if (written.find(outputPathKey(candidate)) == written.end())
+            return candidate;
+    }
+}
+
+
+// One line of the --report file: "<status>\t<name>\t<path>\n". A backslash,
+// tab, carriage return or newline inside a field is written as "\\", "\t",
+// "\r" or "\n", so every line has exactly three fields. Other bytes are
+// written as they are.
+static void writeReportField(FILE* pReport, const string& field)
+{
+    for (string::const_iterator it = field.begin(); it != field.end(); ++it)
+    {
+        switch (*it)
+        {
+            case '\\': fputs("\\\\", pReport); break;
+            case '\t': fputs("\\t", pReport); break;
+            case '\r': fputs("\\r", pReport); break;
+            case '\n': fputs("\\n", pReport); break;
+            default:   fputc(*it, pReport); break;
+        }
+    }
+}
+
+static void writeReportLine(FILE* pReport, const char* szStatus, const string& name, const string& path)
+{
+    if (!pReport)
+        return;
+    fputs(szStatus, pReport);
+    fputc('\t', pReport);
+    writeReportField(pReport, name);
+    fputc('\t', pReport);
+    writeReportField(pReport, path);
+    fputc('\n', pReport);
+}
+
+
 /**************************** COMMAND-LINE PARSING ****************************/
 
 // The valid options
@@ -42,6 +108,7 @@ enum
     OPT_DEST,
     OPT_FULLPATH,
     OPT_LOWERCASE,
+    OPT_REPORT,
 };
 
 
@@ -65,6 +132,7 @@ const CSimpleOpt::SOption COMMAND_LINE_OPTIONS[] = {
     { OPT_FULLPATH,         "--fullpath",       SO_NONE    },
     { OPT_LOWERCASE,        "-c",               SO_NONE    },
     { OPT_LOWERCASE,        "--lowercase",      SO_NONE    },
+    { OPT_REPORT,           "--report",         SO_REQ_SEP },
     
     SO_END_OF_OPTIONS
 };
@@ -109,6 +177,13 @@ void showUsage(const std::string& strApplicationName)
          << "    --prefix <PREFIX>        Path prefix to apply to all patches which do not specify their " << endl
          << "                             own explicit prefix" << endl
          << "    --lowercase, -c:         Convert extracted file paths to lowercase" <<endl
+         << "    --report <FILE>          During extraction, write one line per matched file to FILE:" << endl
+         << "                             <status> TAB <name in the archive> TAB <path written," << endl
+         << "                             relative to --dest, '/'-separated; empty if none>." << endl
+         << "                             Status is 'written', 'renamed' (another file of this run" << endl
+         << "                             already took the path, so it went to 'name (2).ext' etc.)" << endl
+         << "                             or 'failed'. Backslash, tab, CR and newline in a field are" << endl
+         << "                             written as \\\\, \\t, \\r and \\n" << endl
          << endl
          << "Examples:" << endl
          << endl
@@ -134,6 +209,10 @@ void showUsage(const std::string& strApplicationName)
          << "  5) Apply some patches before extracting a specific file from a MPQ archive:" << endl
          << endl
          << "       ./MPQExtractor -p patch-*.MPQ --prefix base -e \"Path\\To\\The\\File\" -o out archive.MPQ" << endl
+         << endl
+         << "  6) Extract everything and record where each file was written:" << endl
+         << endl
+         << "       ./MPQExtractor -e \"*\" -f -o out --report out.tsv archive.MPQ" << endl
          << endl;
 }
 
@@ -205,6 +284,8 @@ int main(int argc, char** argv)
     bool bExtraction = false;
     bool bUseFullPath = false;
     bool bLowerCase = false;
+    string strReportFile;
+    FILE* pReport = NULL;
 
 
     // Parse the command-line parameters
@@ -265,6 +346,10 @@ int main(int argc, char** argv)
                 case OPT_LOWERCASE:
                     bLowerCase = true;
                     break;
+
+                case OPT_REPORT:
+                    strReportFile = args.OptionArg();
+                    break;
             }
         }
         else
@@ -278,6 +363,22 @@ int main(int argc, char** argv)
     {
         cerr << "No MPQ file specified" << endl;
         return -1;
+    }
+
+    if (!strReportFile.empty())
+    {
+        if (!bExtraction)
+        {
+            cerr << "--report needs --extract" << endl;
+            return -1;
+        }
+
+        pReport = fopen(strReportFile.c_str(), "wb");
+        if (!pReport)
+        {
+            cerr << "Failed to open the report file '" << strReportFile << "'" << endl;
+            return -1;
+        }
     }
 
     
@@ -398,27 +499,43 @@ int main(int argc, char** argv)
         if (strDestination.at(strDestination.size() - 1) != '/')
             strDestination += "/";
 
+        // Output paths (relative to --dest) written so far in this run. Two
+        // entries can map to one path (the same plain name in two folders
+        // without --fullpath, names that differ only in case with
+        // --lowercase); the later one is written next to it instead of over
+        // it (uniqueOutputPath).
+        set<string> writtenPaths;
+
         vector<tSearchResult>::iterator iter, iterEnd;
         for (iter = searchResults.begin(), iterEnd = searchResults.end(); iter != iterEnd; ++iter)
         {
-            string strDestName = strDestination;
-            
+            string strOutPath;
+
             if (bUseFullPath)
             {
-                if (bLowerCase){
-                    transform(iter->strFullPath.begin(), iter->strFullPath.end(), iter->strFullPath.begin(), ::tolower);
-                }
+                strOutPath = iter->strFullPath;
+                replace(strOutPath.begin(), strOutPath.end(), '\\', '/');
+            }
+            else
+            {
+                strOutPath = iter->strFileName;
+            }
 
-                strDestName += iter->strFullPath;
+            if (bLowerCase)
+                transform(strOutPath.begin(), strOutPath.end(), strOutPath.begin(), ::tolower);
 
-                size_t offset = strDestName.find("\\");
-                while (offset != string::npos)
-                {
-                    strDestName = strDestName.substr(0, offset) + "/" + strDestName.substr(offset + 1);
-                    offset = strDestName.find("\\");
-                }
+            const char* szStatus = "written";
+            if (writtenPaths.find(outputPathKey(strOutPath)) != writtenPaths.end())
+            {
+                strOutPath = uniqueOutputPath(strOutPath, writtenPaths);
+                szStatus = "renamed";
+            }
 
-                offset = strDestName.find_last_of("/");
+            string strDestName = strDestination + strOutPath;
+
+            if (bUseFullPath)
+            {
+                size_t offset = strDestName.find_last_of("/");
                 if (offset != string::npos)
                 {
                     string dest = strDestName.substr(0, offset + 1);
@@ -438,21 +555,23 @@ int main(int argc, char** argv)
                     }
                 }
             }
-            else
-            {
-                if (bLowerCase){
-                    transform(iter->strFileName.begin(), iter->strFileName.end(), iter->strFileName.begin(), ::tolower);
-                }
-
-                strDestName += iter->strFileName;
-            }
 
             if (!extractFileAnyLocale(hArchive, iter->strFullPath.c_str(), strDestName.c_str()))
+            {
                 cerr << "Failed to extract the file '" << iter->strFullPath << "' in " << strDestName << endl;
+                writeReportLine(pReport, "failed", iter->strFullPath, "");
+                continue;
+            }
+
+            writtenPaths.insert(outputPathKey(strOutPath));
+            writeReportLine(pReport, szStatus, iter->strFullPath, strOutPath);
         }
     }
 
     SFileCloseArchive(hArchive);
+
+    if (pReport && fclose(pReport) != 0)
+        cerr << "Failed to write the report file '" << strReportFile << "'" << endl;
 
     return 0;
 }

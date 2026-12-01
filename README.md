@@ -177,6 +177,32 @@ inside the MPQ archive:**
     $ ls out/
     world/
 
+**Record where each extracted file was written:**
+
+    $ MPQExtractor -e "*" -o out --report out.tsv map.w3x
+    $ cat out.tsv
+    written	war3map.w3i	war3map.w3i
+    written	war3mapImported\\icon.blp	icon.blp
+    renamed	ReplaceableTextures\\icon.blp	icon (2).blp
+    failed	missing.txt	
+
+`--report <FILE>` writes one line per file matched by `-e`, in the order they are extracted:
+`<status>`, the name of the entry in the archive, and the path it was written to, relative to
+`--dest` with `/` separators (empty when nothing was written), separated by tabs. A backslash, tab,
+carriage return or newline inside a name or path is written as `\\`, `\t`, `\r` or `\n` (so the
+archive name `a\b.txt` appears as `a\\b.txt`); other bytes are written as they are, so the path
+column matches the file name on disk byte for byte. The statuses are:
+
+- `written`: extracted to the path made from its name;
+- `renamed`: an earlier file of the same run was already written to that path (two entries with the
+  same name in different folders without `-f`, or names that differ only in case with `-c`), so this
+  one was written next to it as `name (2).ext`, `name (3).ext`, ...;
+- `failed`: the entry could not be extracted.
+
+Renaming happens whether or not `--report` is given: an entry is never written over a file that an
+earlier entry of the same run wrote. Files that were in `--dest` before the run are overwritten as
+before.
+
 
 ## License
 
