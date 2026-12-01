@@ -197,7 +197,9 @@ column matches the file name on disk byte for byte. The statuses are:
 - `renamed`: an earlier file of the same run was already written to that path (two entries with the
   same name in different folders without `-f`, or names that differ only in case with `-c`), so this
   one was written next to it as `name (2).ext`, `name (3).ext`, ...;
-- `failed`: the entry could not be extracted.
+- `failed`: the entry could not be extracted. Storm creates the file before reading the entry, so a
+  failed read can leave a partial (often empty) file; its path is given if so, and empty otherwise.
+  Such a file is kept as before and not written over by a later entry.
 
 Renaming happens whether or not `--report` is given: an entry is never written over a file that an
 earlier entry of the same run wrote. Files that were in `--dest` before the run are overwritten as
