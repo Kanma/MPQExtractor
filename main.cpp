@@ -1,6 +1,7 @@
 #include <StormLib.h>
 #include <SimpleOpt.h>
 #include <iostream>
+#include <fstream>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -30,6 +31,17 @@ struct tSearchResult
     DWORD dwHashIndex;   // the hash-table entry it was found by (HASH_ENTRY_FREE if none)
     DWORD dwBlockIndex;  // the block holding its data (HASH_ENTRY_FREE for an exact name)
     DWORD dwFlags;       // the block's flags
+};
+
+
+// A name to extract by name (-e without '*' or '?', or a line of
+// --extract-names), and where to write it: at target (relative to --dest)
+// when one is given, else at the path made from the name as usual.
+struct tRequest
+{
+    string name;
+    string target;
+    bool bHasTarget;
 };
 
 
@@ -334,6 +346,292 @@ static void writeReportLine(FILE* pReport, const char* szStatus, const string& n
 }
 
 
+// Appends a Unicode code point to out, UTF-8 encoded.
+static void appendUtf8(string& out, unsigned long cp)
+{
+    if (cp < 0x80)
+        out += (char) cp;
+    else if (cp < 0x800)
+    {
+        out += (char) (0xC0 | (cp >> 6));
+        out += (char) (0x80 | (cp & 0x3F));
+    }
+    else if (cp < 0x10000)
+    {
+        out += (char) (0xE0 | (cp >> 12));
+        out += (char) (0x80 | ((cp >> 6) & 0x3F));
+        out += (char) (0x80 | (cp & 0x3F));
+    }
+    else
+    {
+        out += (char) (0xF0 | (cp >> 18));
+        out += (char) (0x80 | ((cp >> 12) & 0x3F));
+        out += (char) (0x80 | ((cp >> 6) & 0x3F));
+        out += (char) (0x80 | (cp & 0x3F));
+    }
+}
+
+static bool parseHex4(const string& s, size_t pos, unsigned long& value)
+{
+    if (pos + 4 > s.size())
+        return false;
+    value = 0;
+    for (size_t i = pos; i < pos + 4; ++i)
+    {
+        char c = s[i];
+        value <<= 4;
+        if (c >= '0' && c <= '9')      value |= c - '0';
+        else if (c >= 'a' && c <= 'f') value |= c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') value |= c - 'A' + 10;
+        else return false;
+    }
+    return true;
+}
+
+// A JSON string starting at s[pos] (the opening quote). On success pos is
+// just past the closing quote. Escapes, \uXXXX included (surrogate pairs
+// too), are decoded to UTF-8; other bytes are kept as they are. A NUL
+// (\u0000) is refused: no archive name can hold one.
+static bool parseJsonString(const string& s, size_t& pos, string& out, string& error)
+{
+    out.clear();
+    if (pos >= s.size() || s[pos] != '"')
+    {
+        error = "expected a string";
+        return false;
+    }
+    ++pos;
+    while (pos < s.size())
+    {
+        unsigned char c = (unsigned char) s[pos++];
+        if (c == '"')
+            return true;
+        if (c < 0x20)
+        {
+            error = "control character in a string";
+            return false;
+        }
+        if (c != '\\')
+        {
+            out += (char) c;
+            continue;
+        }
+        if (pos >= s.size())
+            break;
+        char e = s[pos++];
+        switch (e)
+        {
+            case '"':  out += '"'; break;
+            case '\\': out += '\\'; break;
+            case '/':  out += '/'; break;
+            case 'b':  out += '\b'; break;
+            case 'f':  out += '\f'; break;
+            case 'n':  out += '\n'; break;
+            case 'r':  out += '\r'; break;
+            case 't':  out += '\t'; break;
+            case 'u':
+            {
+                unsigned long cp;
+                if (!parseHex4(s, pos, cp))
+                {
+                    error = "bad \\u escape";
+                    return false;
+                }
+                pos += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF)
+                {
+                    unsigned long low;
+                    if (pos + 6 > s.size() || s[pos] != '\\' || s[pos + 1] != 'u'
+                        || !parseHex4(s, pos + 2, low) || low < 0xDC00 || low > 0xDFFF)
+                    {
+                        error = "unpaired surrogate in a \\u escape";
+                        return false;
+                    }
+                    pos += 6;
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                }
+                else if (cp >= 0xDC00 && cp <= 0xDFFF)
+                {
+                    error = "unpaired surrogate in a \\u escape";
+                    return false;
+                }
+                if (cp == 0)
+                {
+                    error = "NUL in a string";
+                    return false;
+                }
+                appendUtf8(out, cp);
+                break;
+            }
+            default:
+                error = string("bad escape \\") + e;
+                return false;
+        }
+    }
+    error = "unterminated string";
+    return false;
+}
+
+static void skipJsonSpace(const string& s, size_t& pos)
+{
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n'))
+        ++pos;
+}
+
+// One line of an --extract-names file: a JSON object with a "name" (a
+// non-empty string) and an optional "target" (a string, or null for none).
+// Any other key is refused, so that a misspelt key is not silently ignored.
+static bool parseNamesLine(const string& line, tRequest& request, string& error)
+{
+    size_t pos = 0;
+    bool bName = false, bTarget = false;
+    request.name.clear();
+    request.target.clear();
+    request.bHasTarget = false;
+
+    skipJsonSpace(line, pos);
+    if (pos >= line.size() || line[pos] != '{')
+    {
+        error = "expected a JSON object";
+        return false;
+    }
+    ++pos;
+    skipJsonSpace(line, pos);
+    if (pos < line.size() && line[pos] == '}')
+        ++pos;
+    else
+    {
+        while (true)
+        {
+            string key, value;
+            skipJsonSpace(line, pos);
+            if (!parseJsonString(line, pos, key, error))
+                return false;
+            skipJsonSpace(line, pos);
+            if (pos >= line.size() || line[pos] != ':')
+            {
+                error = "expected ':' after \"" + key + "\"";
+                return false;
+            }
+            ++pos;
+            skipJsonSpace(line, pos);
+
+            bool bNull = line.compare(pos, 4, "null") == 0;
+            if (bNull)
+                pos += 4;
+            else if (!parseJsonString(line, pos, value, error))
+            {
+                error = "\"" + key + "\": " + error;
+                return false;
+            }
+
+            if (key == "name")
+            {
+                if (bName)
+                {
+                    error = "\"name\" given twice";
+                    return false;
+                }
+                if (bNull || value.empty())
+                {
+                    error = "\"name\" must be a non-empty string";
+                    return false;
+                }
+                bName = true;
+                request.name = value;
+            }
+            else if (key == "target")
+            {
+                if (bTarget)
+                {
+                    error = "\"target\" given twice";
+                    return false;
+                }
+                bTarget = true;
+                request.bHasTarget = !bNull;
+                request.target = value;
+            }
+            else
+            {
+                error = "unknown key \"" + key + "\"";
+                return false;
+            }
+
+            skipJsonSpace(line, pos);
+            if (pos < line.size() && line[pos] == ',')
+            {
+                ++pos;
+                continue;
+            }
+            if (pos < line.size() && line[pos] == '}')
+            {
+                ++pos;
+                break;
+            }
+            error = "expected ',' or '}'";
+            return false;
+        }
+    }
+    skipJsonSpace(line, pos);
+    if (pos != line.size())
+    {
+        error = "text after the object";
+        return false;
+    }
+    if (!bName)
+    {
+        error = "no \"name\"";
+        return false;
+    }
+    return true;
+}
+
+// Reads an --extract-names file ("-": standard input): JSON Lines, one
+// object per line (parseNamesLine); blank lines are ignored. A malformed
+// line stops the run before anything is extracted.
+static bool loadNamesFile(const string& path, vector<tRequest>& requests)
+{
+    ifstream file;
+    istream* in = &cin;
+    if (path != "-")
+    {
+        file.open(path.c_str(), ios::in | ios::binary);
+        if (!file)
+        {
+            cerr << "Failed to open the names file '" << path << "'" << endl;
+            return false;
+        }
+        in = &file;
+    }
+
+    string line;
+    unsigned long ulLine = 0;
+    while (getline(*in, line))
+    {
+        ++ulLine;
+        size_t pos = 0;
+        skipJsonSpace(line, pos);
+        if (pos == line.size())
+            continue;
+
+        tRequest request;
+        string error;
+        if (!parseNamesLine(line, request, error))
+        {
+            cerr << "--extract-names " << path << ", line " << ulLine << ": " << error << endl;
+            return false;
+        }
+        requests.push_back(request);
+    }
+    if (in->bad())
+    {
+        cerr << "Failed to read the names file '" << path << "'" << endl;
+        return false;
+    }
+    return true;
+}
+
+
 /**************************** COMMAND-LINE PARSING ****************************/
 
 // The valid options
@@ -346,6 +644,7 @@ enum
     OPT_PATCHES,
     OPT_SEARCH,
     OPT_EXTRACT,
+    OPT_EXTRACTNAMES,
     OPT_DEST,
     OPT_FULLPATH,
     OPT_LOWERCASE,
@@ -369,6 +668,7 @@ const CSimpleOpt::SOption COMMAND_LINE_OPTIONS[] = {
     { OPT_SEARCH,           "--search",         SO_REQ_SEP },
     { OPT_EXTRACT,          "-e",               SO_REQ_SEP },
     { OPT_EXTRACT,          "--extract",        SO_REQ_SEP },
+    { OPT_EXTRACTNAMES,     "--extract-names",  SO_REQ_SEP },
     { OPT_DEST,             "-o",               SO_REQ_SEP },
     { OPT_DEST,             "--dest",           SO_REQ_SEP },
     { OPT_FULLPATH,         "-f",               SO_NONE    },
@@ -408,7 +708,15 @@ void showUsage(const std::string& strApplicationName)
          << "    -s <PATTERN>:            Search for the list of files corresponding to a PATTERN" << endl
          << "                             in the archive" << endl
          << "    --extract <PATTERN>," << endl
-         << "    -e <PATTERN>:            Same as --search, but the found files are also extracted" << endl
+         << "    -e <PATTERN>:            Same as --search, but the found files are also extracted." << endl
+         << "                             A name without * or ? is extracted by name; -e can then" << endl
+         << "                             be given several times (a PATTERN can't be mixed with" << endl
+         << "                             other names)" << endl
+         << "    --extract-names <FILE>   Extract the names listed in FILE ('-': standard input)," << endl
+         << "                             JSON Lines, one {\"name\": \"...\", \"target\": \"...\"} per" << endl
+         << "                             line. 'target' (optional) is where to write it, relative" << endl
+         << "                             to --dest; without it, the usual path. Can be combined" << endl
+         << "                             with -e names" << endl
          << "    --dest <PATH>," << endl
          << "    -o <PATH>:               The folder where the files are extracted (default: the" << endl
          << "                             current one)" << endl
@@ -437,6 +745,8 @@ void showUsage(const std::string& strApplicationName)
          << "                             'duplicate' (its data is a block already written in this" << endl
          << "                             run; the path is that file's)," << endl
          << "                             'skipped' (nothing of the name is left to write)," << endl
+         << "                             for names: 'missing' (not in the archive) and 'unsafe'" << endl
+         << "                             (nothing of the name or target is left to write)," << endl
          << "                             'too-large' (over --max-size or --max-total) or 'failed'" << endl
          << "                             (with the path of the partial file it left, if any)." << endl
          << "                             Backslash, tab, CR and newline in a field are written as" << endl
@@ -470,6 +780,10 @@ void showUsage(const std::string& strApplicationName)
          << "  6) Extract everything and record where each file was written:" << endl
          << endl
          << "       ./MPQExtractor -e \"*\" -f -o out --report out.tsv archive.MPQ" << endl
+         << endl
+         << "  7) Extract a list of names, each to a path of its own:" << endl
+         << endl
+         << "       ./MPQExtractor --extract-names names.jsonl -o out --report out.tsv archive.MPQ" << endl
          << endl;
 }
 
@@ -551,14 +865,17 @@ static bool extractFileAnyLocale(HANDLE hArchive, const char* szName, const char
     return false;
 }
 
-// The declared (uncompressed) size of an archive entry, found the same way
-// extractFileAnyLocale() finds the entry: neutral locale first, then each
-// locale the name actually has. Returns false if the entry can't be opened.
-static bool getFileSizeAnyLocale(HANDLE hArchive, const char* szName, unsigned long long* pSize)
+// An archive entry given by name, found the same way extractFileAnyLocale()
+// finds it: neutral locale first, then each locale the name actually has.
+// Its declared (uncompressed) size, and its block and flags, so that names
+// that lead to one block can be written once (sameDataKey). Returns false
+// if the entry can't be opened: the name is not in the archive.
+static bool findFileAnyLocale(HANDLE hArchive, const char* szName, tSearchResult& entry, unsigned long long* pSize)
 {
     HANDLE hFile = NULL;
     if (!SFileOpenFileEx(hArchive, szName, SFILE_OPEN_FROM_MPQ, &hFile))
     {
+        hFile = NULL;
         LCID locales[16];
         DWORD dwMaxLocales = sizeof(locales) / sizeof(locales[0]);
         DWORD dwResult = SFileEnumLocales(hArchive, szName, locales, &dwMaxLocales, 0);
@@ -580,13 +897,21 @@ static bool getFileSizeAnyLocale(HANDLE hArchive, const char* szName, unsigned l
             return false;
     }
 
+    entry.strFullPath = szName;
+    entry.bTooLarge = false;
+    if (!SFileGetFileInfo(hFile, SFileInfoHashIndex, &entry.dwHashIndex, sizeof(DWORD), NULL))
+        entry.dwHashIndex = HASH_ENTRY_FREE;
+    if (!SFileGetFileInfo(hFile, SFileInfoFileIndex, &entry.dwBlockIndex, sizeof(DWORD), NULL)
+        || !SFileGetFileInfo(hFile, SFileInfoFlags, &entry.dwFlags, sizeof(DWORD), NULL))
+    {
+        entry.dwBlockIndex = HASH_ENTRY_FREE;  // not grouped with other names
+        entry.dwFlags = 0;
+    }
+
     DWORD dwHigh = 0;
     DWORD dwLow = SFileGetFileSize(hFile, &dwHigh);
     SFileCloseFile(hFile);
-    if (dwLow == SFILE_INVALID_SIZE)
-        return false;
-
-    *pSize = ((unsigned long long) dwHigh << 32) | dwLow;
+    *pSize = (dwLow == SFILE_INVALID_SIZE) ? 0 : (((unsigned long long) dwHigh << 32) | dwLow);
     return true;
 }
 
@@ -600,6 +925,10 @@ int main(int argc, char** argv)
     string strSearchPattern;
     string strDestination = ".";
     vector<tSearchResult> searchResults;
+    vector<tRequest> requests;      // names to extract by name, in the order given
+    bool bExtractPattern = false;   // -e with a pattern (strSearchPattern)
+    bool bNamesFile = false;        // --extract-names given
+    bool bSearchOption = false;     // -s given
     bool bExtraction = false;
     bool bUseFullPath = false;
     bool bLowerCase = false;
@@ -613,7 +942,25 @@ int main(int argc, char** argv)
     unsigned long long ullMaxTotal = 0;  // 0 = unlimited
 
 
-    // Parse the command-line parameters
+    // Parse the command-line parameters. SimpleOpt takes an argument that
+    // starts with '-' for an option, so "--extract-names -" (standard input)
+    // is passed to it as "--extract-names=-".
+    static char szNamesFromStdin[] = "--extract-names=-";
+    vector<char*> argvCopy;
+    for (int i = 0; i < argc; ++i)
+    {
+        if (i + 1 < argc && !strcmp(argv[i], "--extract-names") && !strcmp(argv[i + 1], "-"))
+        {
+            argvCopy.push_back(szNamesFromStdin);
+            ++i;
+        }
+        else
+            argvCopy.push_back(argv[i]);
+    }
+    argvCopy.push_back(NULL);
+    argc = (int) argvCopy.size() - 1;
+    argv = &argvCopy[0];
+
     CSimpleOpt args(argc, argv, COMMAND_LINE_OPTIONS);
     while (args.Next())
     {
@@ -653,10 +1000,40 @@ int main(int argc, char** argv)
 
                 case OPT_SEARCH:
                     strSearchPattern = args.OptionArg();
+                    bSearchOption = true;
                     break;
 
                 case OPT_EXTRACT:
-                    strSearchPattern = args.OptionArg();
+                {
+                    // Each exact name is extracted by name, in the order
+                    // given; a pattern is searched for. One pattern can't be
+                    // mixed with other -e (checked below).
+                    string arg = args.OptionArg();
+                    if (arg.find_first_of("*?") != string::npos)
+                    {
+                        if (bExtractPattern)
+                        {
+                            cerr << "-e: only one pattern (with * or ?) can be extracted per run" << endl;
+                            return -1;
+                        }
+                        strSearchPattern = arg;
+                        bExtractPattern = true;
+                    }
+                    else
+                    {
+                        tRequest request;
+                        request.name = arg;
+                        request.bHasTarget = false;
+                        requests.push_back(request);
+                    }
+                    bExtraction = true;
+                    break;
+                }
+
+                case OPT_EXTRACTNAMES:
+                    if (!loadNamesFile(args.OptionArg(), requests))
+                        return -1;
+                    bNamesFile = true;
                     bExtraction = true;
                     break;
 
@@ -703,6 +1080,20 @@ int main(int argc, char** argv)
     if (args.FileCount() != 1)
     {
         cerr << "No MPQ file specified" << endl;
+        return -1;
+    }
+
+    // A pattern extraction plans the whole set of matches together (shared
+    // blocks, output paths); names are each extracted by name, in the order
+    // given. Mixing the two in one run is refused rather than guessed at.
+    if (bExtractPattern && (!requests.empty() || bNamesFile))
+    {
+        cerr << "-e with a pattern (* or ?) can't be combined with other -e names or --extract-names" << endl;
+        return -1;
+    }
+    if (bSearchOption && bExtraction)
+    {
+        cerr << "--search can't be combined with --extract or --extract-names" << endl;
         return -1;
     }
 
@@ -788,91 +1179,55 @@ int main(int argc, char** argv)
 
     
     // Search the files
-    if (!strSearchPattern.empty())
+    if (!strSearchPattern.empty() && strSearchPattern.find_first_of("*?") != string::npos)
     {
-        if ((strSearchPattern.find("*") == string::npos) && (strSearchPattern.find("?") == string::npos))
+        cout << endl;
+        cout << "Searching for '" << strSearchPattern << "'..." << endl;
+
+        SFILE_FIND_DATA findData;
+        HANDLE handle = SFileFindFirstFile(hArchive, strSearchPattern.c_str(), &findData, 0);
+
+        if (handle)
         {
-            // An exact name is extracted whatever it declares, so the limits are
-            // checked here too: an entry can declare gigabytes that compress
-            // to a few megabytes. Only the one file would be written, so
-            // --max-total caps it like --max-size.
-            unsigned long long ullLimit = ullMaxSize;
-            if (ullMaxTotal && (!ullLimit || ullMaxTotal < ullLimit))
-                ullLimit = ullMaxTotal;
+            unsigned long ulSkipped = 0;
 
-            unsigned long long ullSize = 0;
-            if (ullLimit && bExtraction
-                && getFileSizeAnyLocale(hArchive, strSearchPattern.c_str(), &ullSize)
-                && ullSize > ullLimit)
-            {
-                cerr << "Refusing oversized file: " << strSearchPattern << " (" << ullSize
-                     << " bytes, limit " << ullLimit << ")" << endl;
-                writeReportLine(pReport, "too-large", strSearchPattern, "");
-                if (pReport)
-                    fclose(pReport);
-                SFileCloseArchive(hArchive);
-                return -1;
-            }
+            cout << endl;
+            cout << "Found files:" << endl;
 
-            tSearchResult r;
-            r.strFullPath = strSearchPattern;
-            r.bTooLarge = false;
-            r.dwHashIndex = HASH_ENTRY_FREE;
-            r.dwBlockIndex = HASH_ENTRY_FREE;
-            r.dwFlags = 0;
+            do {
+                // Files over --max-size are left out of the list and not
+                // extracted; they are kept only to be named in the report.
+                tSearchResult r;
+                r.strFullPath = findData.cFileName;
+                r.bTooLarge = ullMaxSize && findData.dwFileSize > ullMaxSize;
+                r.dwHashIndex = findData.dwHashIndex;
+                r.dwBlockIndex = findData.dwBlockIndex;
+                r.dwFlags = findData.dwFileFlags;
 
-            searchResults.push_back(r);
+                if (r.bTooLarge)
+                    ++ulSkipped;
+                else
+                    cout << "  - " << findData.cFileName << endl;
+
+                searchResults.push_back(r);
+            } while (SFileFindNextFile(handle, &findData));
+
+            SFileFindClose(handle);
+
+            if (bExtraction)
+                nameEntriesSharingBlocks(hArchive, strApplyListFile, strSearchPattern, searchResults);
+
+            if (ulSkipped)
+                cerr << "Skipped " << ulSkipped << " file(s) larger than --max-size" << endl;
         }
         else
         {
-            cout << endl;
-            cout << "Searching for '" << strSearchPattern << "'..." << endl;
-
-            SFILE_FIND_DATA findData;
-            HANDLE handle = SFileFindFirstFile(hArchive, strSearchPattern.c_str(), &findData, 0);
-        
-            if (handle)
-            {
-                unsigned long ulSkipped = 0;
-
-                cout << endl;
-                cout << "Found files:" << endl;
-
-                do {
-                    // Files over --max-size are left out of the list and not
-                    // extracted; they are kept only to be named in the report.
-                    tSearchResult r;
-                    r.strFullPath = findData.cFileName;
-                    r.bTooLarge = ullMaxSize && findData.dwFileSize > ullMaxSize;
-                    r.dwHashIndex = findData.dwHashIndex;
-                    r.dwBlockIndex = findData.dwBlockIndex;
-                    r.dwFlags = findData.dwFileFlags;
-
-                    if (r.bTooLarge)
-                        ++ulSkipped;
-                    else
-                        cout << "  - " << findData.cFileName << endl;
-
-                    searchResults.push_back(r);
-                } while (SFileFindNextFile(handle, &findData));
-
-                SFileFindClose(handle);
-
-                if (bExtraction)
-                    nameEntriesSharingBlocks(hArchive, strApplyListFile, strSearchPattern, searchResults);
-
-                if (ulSkipped)
-                    cerr << "Skipped " << ulSkipped << " file(s) larger than --max-size" << endl;
-            }
-            else
-            {
-                cout << "No file found!" << endl;
-            }
+            cout << "No file found!" << endl;
         }
     }
 
     // Extraction
-    if (bExtraction && !searchResults.empty())
+    if (bExtraction && (!searchResults.empty() || !requests.empty()))
     {
         cout << endl;
         cout << "Extracting files..." << endl;
@@ -887,32 +1242,37 @@ int main(int argc, char** argv)
         // Output paths (relative to --dest) written so far in this run. Two
         // entries can map to one path (the same plain name in two folders
         // without --fullpath, names that differ only in case with
-        // --lowercase, names that are equal once made safe); the one
-        // extracted later (planExtraction) is written next to it instead of
-        // over it (uniqueOutputPath).
+        // --lowercase, names that are equal once made safe, two names given
+        // one target); the one extracted later (planExtraction, or later in
+        // the list of names) is written next to it instead of over it
+        // (uniqueOutputPath).
         set<string> writtenPaths;
 
-        // Extract one entry: returns its status for the report, and sets
-        // strReportedPath to the path to report with it ("" for none).
-        auto extractEntry = [&](const tSearchResult& entry, string& strReportedPath) -> const char*
+        // The path an entry is written at, relative to --dest: made from its
+        // name so that it stays inside --dest (safeOutputPath; it is still
+        // looked up by its own name), its last component without
+        // --fullpath, lowercased with --lowercase. Empty if nothing of the
+        // name is left.
+        auto outputPathFor = [&](const string& name) -> string
         {
-            strReportedPath.clear();
-
-            // The entry is written at a path made from its name that stays
-            // inside --dest (safeOutputPath); it is still looked up by its
-            // own name.
-            string strOutPath = safeOutputPath(entry.strFullPath);
+            string strOutPath = safeOutputPath(name);
             if (strOutPath.empty())
-            {
-                cerr << "Skipping unsafe file name: " << entry.strFullPath << endl;
-                return "skipped";
-            }
+                return strOutPath;
 
             if (!bUseFullPath)
                 strOutPath = strOutPath.substr(strOutPath.find_last_of('/') + 1);
 
             if (bLowerCase)
                 transform(strOutPath.begin(), strOutPath.end(), strOutPath.begin(), ::tolower);
+            return strOutPath;
+        };
+
+        // Extract the entry "name" at strOutPath (relative to --dest, made
+        // safe): returns its status for the report, and sets strReportedPath
+        // to the path to report with it ("" for none).
+        auto writeEntry = [&](const string& name, string strOutPath, string& strReportedPath) -> const char*
+        {
+            strReportedPath.clear();
 
             const char* szStatus = "written";
             if (writtenPaths.find(outputPathKey(strOutPath)) != writtenPaths.end())
@@ -923,7 +1283,9 @@ int main(int argc, char** argv)
 
             string strDestName = strDestination + strOutPath;
 
-            if (bUseFullPath)
+            // Folders are created with --fullpath (--dest itself included, as
+            // before) and for a target in a folder.
+            if (bUseFullPath || strOutPath.find('/') != string::npos)
             {
                 size_t offset = strDestName.find_last_of("/");
                 if (offset != string::npos)
@@ -949,9 +1311,9 @@ int main(int argc, char** argv)
             struct stat st;
             bool bExisted = (stat(strDestName.c_str(), &st) == 0);
 
-            if (!extractFileAnyLocale(hArchive, entry.strFullPath.c_str(), strDestName.c_str()))
+            if (!extractFileAnyLocale(hArchive, name.c_str(), strDestName.c_str()))
             {
-                cerr << "Failed to extract the file '" << entry.strFullPath << "' in " << strDestName << endl;
+                cerr << "Failed to extract the file '" << name << "' in " << strDestName << endl;
 
                 // Storm creates the file before reading the entry, so a read
                 // that fails can leave a partial (often empty) file behind. It
@@ -968,11 +1330,8 @@ int main(int argc, char** argv)
             writtenPaths.insert(outputPathKey(strOutPath));
             strReportedPath = strOutPath;
 
-            if (ullMaxTotal)
-            {
-                if (stat(strDestName.c_str(), &st) == 0)
-                    ullWritten += st.st_size;
-            }
+            if (stat(strDestName.c_str(), &st) == 0)
+                ullWritten += st.st_size;
             return szStatus;
         };
 
@@ -1001,7 +1360,18 @@ int main(int argc, char** argv)
             }
 
             string strPath;
-            const char* szStatus = bTotalReached ? "too-large" : extractEntry(entry, strPath);
+            const char* szStatus = "too-large";
+            if (!bTotalReached)
+            {
+                string strOutPath = outputPathFor(entry.strFullPath);
+                if (strOutPath.empty())
+                {
+                    cerr << "Skipping unsafe file name: " << entry.strFullPath << endl;
+                    szStatus = "skipped";
+                }
+                else
+                    szStatus = writeEntry(entry.strFullPath, strOutPath, strPath);
+            }
             writeReportLine(pReport, szStatus, entry.strFullPath, strPath);
 
             // The same data under other names is not written again: those
@@ -1011,6 +1381,78 @@ int main(int argc, char** argv)
             for (size_t i = 0; i < planned->duplicates.size(); ++i)
                 writeReportLine(pReport, bWritten ? "duplicate" : szStatus,
                                 searchResults[planned->duplicates[i]].strFullPath, bWritten ? strPath : "");
+        }
+
+        // Names (-e without a pattern, --extract-names), one at a time in the
+        // order given, each with one line in the report: 'missing' when the
+        // archive has no such entry (the run goes on); 'duplicate' when its
+        // block was already written in this run under an earlier name (not
+        // written again; the path is that file's); 'unsafe' when nothing of
+        // its target, or without one of its name, is left to write;
+        // 'too-large' when it declares more than --max-size or more than is
+        // left of --max-total; else 'written', 'renamed' or 'failed' as for a
+        // pattern. A single -e name keeps its old behaviour on a limit: it is
+        // refused with exit code 255.
+        bool bSingleName = requests.size() == 1 && !bNamesFile;
+        map<string, string> writtenBlocks;  // sameDataKey -> path written for it
+        for (vector<tRequest>::const_iterator request = requests.begin(); request != requests.end(); ++request)
+        {
+            const string& name = request->name;
+
+            tSearchResult entry;
+            unsigned long long ullSize = 0;
+            if (!findFileAnyLocale(hArchive, name.c_str(), entry, &ullSize))
+            {
+                cerr << "File not found: " << name << endl;
+                writeReportLine(pReport, "missing", name, "");
+                continue;
+            }
+
+            string key = sameDataKey(entry);
+            map<string, string>::const_iterator written = key.empty() ? writtenBlocks.end() : writtenBlocks.find(key);
+            if (written != writtenBlocks.end())
+            {
+                writeReportLine(pReport, "duplicate", name, written->second);
+                continue;
+            }
+
+            string strOutPath = request->bHasTarget ? safeOutputPath(request->target) : outputPathFor(name);
+            if (strOutPath.empty())
+            {
+                cerr << "Skipping unsafe file name: " << (request->bHasTarget ? request->target : name) << endl;
+                writeReportLine(pReport, "unsafe", name, "");
+                continue;
+            }
+
+            // An entry can declare gigabytes that compress to a few megabytes,
+            // so the declared size is checked before anything is written.
+            // Once --max-total is used up, nothing more is written.
+            unsigned long long ullLeft = ullMaxTotal - min(ullWritten, ullMaxTotal);
+            bool bOverSize = ullMaxSize && ullSize > ullMaxSize;
+            bool bOverTotal = ullMaxTotal && (ullSize > ullLeft || ullLeft == 0);
+            if (bOverSize || bOverTotal)
+            {
+                unsigned long long ullLimit = bOverSize ? ullMaxSize : ullLeft;
+                if (bOverSize && bOverTotal)
+                    ullLimit = min(ullMaxSize, ullLeft);
+                cerr << "Refusing oversized file: " << name << " (" << ullSize
+                     << " bytes, limit " << ullLimit << ")" << endl;
+                writeReportLine(pReport, "too-large", name, "");
+                if (bSingleName)
+                {
+                    if (pReport)
+                        fclose(pReport);
+                    SFileCloseArchive(hArchive);
+                    return -1;
+                }
+                continue;
+            }
+
+            string strPath;
+            const char* szStatus = writeEntry(name, strOutPath, strPath);
+            writeReportLine(pReport, szStatus, name, strPath);
+            if (!key.empty() && (!strcmp(szStatus, "written") || !strcmp(szStatus, "renamed")))
+                writtenBlocks[key] = strPath;
         }
     }
 
