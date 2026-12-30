@@ -220,7 +220,36 @@ own name from the archive's `(listfile)` or `-a` list where one leads to it, and
 name otherwise. An encrypted block counts as the same data only for names with the same last
 component (its key is made from it). A name with several locales has one hash-table entry per
 locale, normally each with its own block: those are not duplicates and are extracted as before.
-An exact name given to `-e` is one entry and is extracted as before.
+With patches applied (`-p`), blocks are not compared and every entry is written on its own.
+
+**Extract several files by name in one run:**
+
+    $ MPQExtractor -e "war3map.w3i" -e "war3mapImported\icon.blp" -o out map.w3x
+
+`-e` can be repeated for names without `*` or `?`. Each is looked up by its name, in the order given.
+A pattern can't be combined with other names, and `--search` can't be combined with an extraction.
+
+For longer lists, or to choose where each file goes, use `--extract-names <FILE>` (`-` reads standard
+input), with one JSON object per line:
+
+    $ cat names.jsonl
+    {"name": "war3map.w3i"}
+    {"name": "war3mapImported\\icon.blp", "target": "icons/icon.blp"}
+    $ MPQExtractor --extract-names names.jsonl -o out --report out.tsv map.w3x
+
+`target` is optional and relative to `--dest`; components that would leave `--dest` are dropped. Without
+it, the file goes where `-f` and `-c` put it. A malformed line or an unknown key stops the run before
+anything is extracted.
+
+With `--report`, there is one line per name, in the order given. Besides the statuses above:
+
+- `missing`: the archive has no such entry; the run goes on;
+- `unsafe`: nothing is left of the target (or name) once it is kept inside `--dest`;
+- `too-large`: larger than `--max-size`, or than what is left of `--max-total`; the run goes on (a
+  single `-e` name is still refused with exit code 255).
+
+A name whose block was already written under an earlier name is a `duplicate` of that file, even if it
+has a target of its own.
 
 
 ## License

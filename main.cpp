@@ -1178,6 +1178,12 @@ int main(int argc, char** argv)
     }
 
     
+    // Entries that point at one block are written once (sameDataKey). A block
+    // index only means something within one archive, and with patches applied
+    // an entry can come from any archive of the chain, so there every entry is
+    // written on its own.
+    const bool bShareBlocks = patches.empty();
+
     // Search the files
     if (!strSearchPattern.empty() && strSearchPattern.find_first_of("*?") != string::npos)
     {
@@ -1201,7 +1207,7 @@ int main(int argc, char** argv)
                 r.strFullPath = findData.cFileName;
                 r.bTooLarge = ullMaxSize && findData.dwFileSize > ullMaxSize;
                 r.dwHashIndex = findData.dwHashIndex;
-                r.dwBlockIndex = findData.dwBlockIndex;
+                r.dwBlockIndex = bShareBlocks ? findData.dwBlockIndex : HASH_ENTRY_FREE;
                 r.dwFlags = findData.dwFileFlags;
 
                 if (r.bTooLarge)
@@ -1214,7 +1220,7 @@ int main(int argc, char** argv)
 
             SFileFindClose(handle);
 
-            if (bExtraction)
+            if (bExtraction && bShareBlocks)
                 nameEntriesSharingBlocks(hArchive, strApplyListFile, strSearchPattern, searchResults);
 
             if (ulSkipped)
@@ -1408,7 +1414,7 @@ int main(int argc, char** argv)
                 continue;
             }
 
-            string key = sameDataKey(entry);
+            string key = bShareBlocks ? sameDataKey(entry) : "";
             map<string, string>::const_iterator written = key.empty() ? writtenBlocks.end() : writtenBlocks.find(key);
             if (written != writtenBlocks.end())
             {
