@@ -22,9 +22,52 @@ using namespace std;
 
 struct tSearchResult
 {
-    string strFileName;
     string strFullPath;
 };
+
+
+// Where an archive entry is written, relative to the destination folder.
+// Entry names come from the archive itself (its hash table, its (listfile))
+// or from list files built out of its contents, so a crafted archive can name
+// an entry "..\..\x", "/x" or "c:\x" and, with --fullpath, have it written
+// outside --dest. The name is split on '\' and '/'; a drive prefix (a first
+// component like "c:"), empty components, "." and ".." are dropped, control
+// characters become '_', and the rest is joined with '/'. An empty result
+// means the name has nothing that can be written. Only the output path is
+// changed: the entry is still looked up in the archive by its own name.
+static string safeOutputPath(const string& name)
+{
+    string result;
+    size_t start = 0;
+    bool first = true;
+    while (start <= name.size())
+    {
+        size_t end = name.find_first_of("/\\", start);
+        if (end == string::npos)
+            end = name.size();
+        string component = name.substr(start, end - start);
+        start = end + 1;
+
+        char letter = (char) (component.empty() ? 0 : component[0] | 0x20);
+        bool drive = first && component.size() == 2 && component[1] == ':'
+                     && letter >= 'a' && letter <= 'z';
+        first = false;
+        if (drive || component.empty() || component == "." || component == "..")
+            continue;
+
+        for (string::iterator it = component.begin(); it != component.end(); ++it)
+        {
+            unsigned char c = (unsigned char) *it;
+            if (c < 0x20 || c == 0x7f)
+                *it = '_';
+        }
+
+        if (!result.empty())
+            result += '/';
+        result += component;
+    }
+    return result;
+}
 
 
 /**************************** COMMAND-LINE PARSING ****************************/
@@ -115,9 +158,11 @@ void showUsage(const std::string& strApplicationName)
          << "    --lowercase, -c:         Convert extracted file paths to lowercase" <<endl
          << "    --max-size <SIZE>        Ignore files matched by a search pattern whose declared" << endl
          << "                             (uncompressed) size exceeds SIZE. Accepts K, M and G" << endl
-         << "                             suffixes (e.g. 64K)" << endl
+         << "                             suffixes (e.g. 64K). An exact name given to -e whose size" << endl
+         << "                             exceeds SIZE is refused (nothing extracted, exit code 255)" << endl
          << "    --max-total <SIZE>       Stop extracting once SIZE bytes have been written in total" << endl
-         << "                             (same suffixes as --max-size)" << endl
+         << "                             (same suffixes as --max-size); also refuses an exact name" << endl
+         << "                             larger than SIZE" << endl
          << endl
          << "Examples:" << endl
          << endl
@@ -222,6 +267,45 @@ static bool extractFileAnyLocale(HANDLE hArchive, const char* szName, const char
     }
 
     return false;
+}
+
+// The declared (uncompressed) size of an archive entry, found the same way
+// extractFileAnyLocale() finds the entry: neutral locale first, then each
+// locale the name actually has. Returns false if the entry can't be opened.
+static bool getFileSizeAnyLocale(HANDLE hArchive, const char* szName, unsigned long long* pSize)
+{
+    HANDLE hFile = NULL;
+    if (!SFileOpenFileEx(hArchive, szName, SFILE_OPEN_FROM_MPQ, &hFile))
+    {
+        LCID locales[16];
+        DWORD dwMaxLocales = sizeof(locales) / sizeof(locales[0]);
+        DWORD dwResult = SFileEnumLocales(hArchive, szName, locales, &dwMaxLocales, 0);
+        if (dwResult != ERROR_SUCCESS && dwResult != ERROR_INSUFFICIENT_BUFFER)
+            return false;
+        if (dwMaxLocales > sizeof(locales) / sizeof(locales[0]))
+            dwMaxLocales = sizeof(locales) / sizeof(locales[0]);
+
+        for (DWORD i = 0; i < dwMaxLocales && hFile == NULL; ++i)
+        {
+            if (locales[i] == 0)
+                continue;
+            SFileSetLocale(locales[i]);
+            if (!SFileOpenFileEx(hArchive, szName, SFILE_OPEN_FROM_MPQ, &hFile))
+                hFile = NULL;
+            SFileSetLocale(0);
+        }
+        if (hFile == NULL)
+            return false;
+    }
+
+    DWORD dwHigh = 0;
+    DWORD dwLow = SFileGetFileSize(hFile, &dwHigh);
+    SFileCloseFile(hFile);
+    if (dwLow == SFILE_INVALID_SIZE)
+        return false;
+
+    *pSize = ((unsigned long long) dwHigh << 32) | dwLow;
+    return true;
 }
 
 int main(int argc, char** argv)
@@ -404,8 +488,26 @@ int main(int argc, char** argv)
     {
         if ((strSearchPattern.find("*") == string::npos) && (strSearchPattern.find("?") == string::npos))
         {
+            // An exact name is extracted whatever it declares, so the limits are
+            // checked here too: an entry can declare gigabytes that compress
+            // to a few megabytes. Only the one file would be written, so
+            // --max-total caps it like --max-size.
+            unsigned long long ullLimit = ullMaxSize;
+            if (ullMaxTotal && (!ullLimit || ullMaxTotal < ullLimit))
+                ullLimit = ullMaxTotal;
+
+            unsigned long long ullSize = 0;
+            if (ullLimit && bExtraction
+                && getFileSizeAnyLocale(hArchive, strSearchPattern.c_str(), &ullSize)
+                && ullSize > ullLimit)
+            {
+                cerr << "Refusing oversized file: " << strSearchPattern << " (" << ullSize
+                     << " bytes, limit " << ullLimit << ")" << endl;
+                SFileCloseArchive(hArchive);
+                return -1;
+            }
+
             tSearchResult r;
-            r.strFileName = strSearchPattern.substr(strSearchPattern.find_last_of("\\") + 1);
             r.strFullPath = strSearchPattern;
 
             searchResults.push_back(r);
@@ -435,7 +537,6 @@ int main(int argc, char** argv)
                     cout << "  - " << findData.cFileName << endl;
 
                     tSearchResult r;
-                    r.strFileName = findData.szPlainName;
                     r.strFullPath = findData.cFileName;
 
                     searchResults.push_back(r);
@@ -475,24 +576,27 @@ int main(int argc, char** argv)
                 break;
             }
 
-            string strDestName = strDestination;
-            
+            // The entry is written at a path made from its name that stays
+            // inside --dest (safeOutputPath); it is still looked up by its
+            // own name.
+            string strOutPath = safeOutputPath(iter->strFullPath);
+            if (strOutPath.empty())
+            {
+                cerr << "Skipping unsafe file name: " << iter->strFullPath << endl;
+                continue;
+            }
+
+            if (!bUseFullPath)
+                strOutPath = strOutPath.substr(strOutPath.find_last_of('/') + 1);
+
+            if (bLowerCase)
+                transform(strOutPath.begin(), strOutPath.end(), strOutPath.begin(), ::tolower);
+
+            string strDestName = strDestination + strOutPath;
+
             if (bUseFullPath)
             {
-                if (bLowerCase){
-                    transform(iter->strFullPath.begin(), iter->strFullPath.end(), iter->strFullPath.begin(), ::tolower);
-                }
-
-                strDestName += iter->strFullPath;
-
-                size_t offset = strDestName.find("\\");
-                while (offset != string::npos)
-                {
-                    strDestName = strDestName.substr(0, offset) + "/" + strDestName.substr(offset + 1);
-                    offset = strDestName.find("\\");
-                }
-
-                offset = strDestName.find_last_of("/");
+                size_t offset = strDestName.find_last_of("/");
                 if (offset != string::npos)
                 {
                     string dest = strDestName.substr(0, offset + 1);
@@ -511,14 +615,6 @@ int main(int argc, char** argv)
                         start = dest.find("/", start + 1);
                     }
                 }
-            }
-            else
-            {
-                if (bLowerCase){
-                    transform(iter->strFileName.begin(), iter->strFileName.end(), iter->strFileName.begin(), ::tolower);
-                }
-
-                strDestName += iter->strFileName;
             }
 
             if (!extractFileAnyLocale(hArchive, iter->strFullPath.c_str(), strDestName.c_str()))
